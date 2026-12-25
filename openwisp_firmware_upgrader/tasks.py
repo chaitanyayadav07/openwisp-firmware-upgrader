@@ -14,6 +14,11 @@ from .swapper import load_model
 
 logger = logging.getLogger(__name__)
 
+TIMEOUT_MESSAGE = _(
+    "Operation timed out while waiting to verify the upgrade. "
+    "The firmware outcome on the device is unconfirmed."
+)
+
 
 @shared_task(
     bind=True,
@@ -49,13 +54,35 @@ def upgrade_firmware(self, operation_id):
         claimed = UpgradeOperation.objects.filter(
             pk=operation.pk, status="in-progress"
         ).update(status="failed")
-        if claimed:
-            # The conditional UPDATE changes the row, not this Python instance.
-            # Therefore, we explicitly set the operation.status again.
+        operation.refresh_from_db(fields=["status", "log"])
+        if claimed or operation.status == "failed":
+            raw_error = repr(SoftTimeLimitExceeded())
+            if operation.log and raw_error in operation.log:
+                lines = [
+                    line
+                    for line in operation.log.splitlines()
+                    if line.strip() != raw_error
+                ]
+                operation.log = "\n".join(lines)
             operation.status = "failed"
             operation.log_line(
-                _("Operation timed out."), update_fields=["status", "log", "modified"]
+                TIMEOUT_MESSAGE, update_fields=["status", "log", "modified"]
             )
+        logger.warning("SoftTimeLimitExceeded raised in upgrade_firmware task")
+        return
+
+    # In case the soft time limit occurred and was saved prior to return
+    operation.refresh_from_db(fields=["status", "log"])
+    raw_error = repr(SoftTimeLimitExceeded())
+    if operation.log and raw_error in operation.log:
+        lines = [
+            line for line in operation.log.splitlines() if line.strip() != raw_error
+        ]
+        operation.log = "\n".join(lines)
+        operation.status = "failed"
+        operation.log_line(
+            TIMEOUT_MESSAGE, update_fields=["status", "log", "modified"]
+        )
         logger.warning("SoftTimeLimitExceeded raised in upgrade_firmware task")
 
 
